@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: suthaccp-iot
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start:cloud
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_MODE
+        value: postgres
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: IOT_HMAC_SECRET
+        generateValue: true
+      - key: UPLOAD_DIR
+        value: /tmp/haccp-uploads
+      - key: BACKUP_DIR
+        value: /tmp/haccp-backups
+      - key: DATABASE_URL
+        fromDatabase:
+          name: suthaccp-db
+          property: connectionString
+
+databases:
+  - name: suthaccp-db
+    plan: free
+    databaseName: haccp_dairy
+    user: haccp

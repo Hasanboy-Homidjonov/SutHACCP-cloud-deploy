@@ -1,0 +1,5 @@
+ALTER TABLE haccp_team_members
+  ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT '',
+  ADD COLUMN IF NOT EXISTS assigned_at DATE DEFAULT CURRENT_DATE,
+  ADD COLUMN IF NOT EXISTS certificate_doc_id UUID REFERENCES documents(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS certificate_version_id UUID REFERENCES document_versions(id) ON DELETE SET NULL;
