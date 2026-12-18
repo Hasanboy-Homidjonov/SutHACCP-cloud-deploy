@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { dbQuery } from '@/db/client';
+import { generateOpaqueToken, sha256Hex } from '@/modules/auth/password';
 
 export type TelegramLang = 'uz' | 'ru' | 'en';
 
@@ -54,16 +56,53 @@ const LANG_SELECTED_TOAST: Record<TelegramLang, string> = {
   en: '✅ English language selected!',
 };
 
-export function buildLanguageKeyboard(activeLang?: TelegramLang) {
-  return {
-    inline_keyboard: [
-      [
-        { text: `${activeLang === 'uz' ? '✅ ' : ''}🇺🇿 O‘zbekcha`, callback_data: 'set_lang:uz' },
-        { text: `${activeLang === 'ru' ? '✅ ' : ''}🇷🇺 Русский`, callback_data: 'set_lang:ru' },
-        { text: `${activeLang === 'en' ? '✅ ' : ''}🇬🇧 English`, callback_data: 'set_lang:en' },
-      ],
+export function getTelegramOwnerChatId(): string {
+  return (process.env.TELEGRAM_OWNER_CHAT_ID || '7034211289').trim();
+}
+
+export function isTelegramOwner(chatId: string): boolean {
+  const ownerId = getTelegramOwnerChatId();
+  return Boolean(ownerId) && String(chatId || '').trim() === ownerId;
+}
+
+export function getPublicSiteBaseUrl(): string {
+  const explicit = process.env.APP_URL?.trim() || process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (explicit) return explicit.replace(/\/$/, '');
+  const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
+  if (railwayDomain) return `https://${railwayDomain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`;
+  return 'https://suthaccp-iot-production.up.railway.app';
+}
+
+function formatTashkentDateTime(input: Date | string = new Date()): string {
+  try {
+    const dt = typeof input === 'string' ? new Date(input) : input;
+    return new Intl.DateTimeFormat('uz-UZ', {
+      timeZone: 'Asia/Tashkent',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(dt);
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+export function buildLanguageKeyboard(activeLang?: TelegramLang, chatId?: string) {
+  const rows: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [
+    [
+      { text: `${activeLang === 'uz' ? '✅ ' : ''}🇺🇿 O‘zbekcha`, callback_data: 'set_lang:uz' },
+      { text: `${activeLang === 'ru' ? '✅ ' : ''}🇷🇺 Русский`, callback_data: 'set_lang:ru' },
+      { text: `${activeLang === 'en' ? '✅ ' : ''}🇬🇧 English`, callback_data: 'set_lang:en' },
     ],
-  };
+  ];
+  if (chatId && isTelegramOwner(chatId)) {
+    rows.push([{ text: '🔐 Admin Panel (Faqat sizga)', callback_data: 'admin:menu' }]);
+  }
+  return { inline_keyboard: rows };
 }
 
 export function isTelegramBotEnabled(): boolean {
@@ -216,18 +255,19 @@ function buildAboutText(lang: TelegramLang): string {
   );
 }
 
-interface TelegramUpdate {
+export interface TelegramUpdate {
   update_id: number;
   message?: {
+    message_id?: number;
     text?: string;
-    chat?: { id: number; username?: string; first_name?: string };
-    from?: { id: number; username?: string; first_name?: string; language_code?: string };
+    chat?: { id: number; username?: string; first_name?: string; last_name?: string };
+    from?: { id: number; username?: string; first_name?: string; last_name?: string; language_code?: string };
   };
   callback_query?: {
     id: string;
     data?: string;
-    from: { id: number; username?: string; first_name?: string };
-    message?: { chat?: { id: number } };
+    from: { id: number; username?: string; first_name?: string; last_name?: string; language_code?: string };
+    message?: { message_id?: number; chat?: { id: number } };
   };
 }
 
@@ -240,12 +280,606 @@ export interface TelegramVerificationState {
   lang: TelegramLang;
 }
 
+const EVENT_LABELS_UZ: Record<string, string> = {
+  START: '🟢 Botga /start bosdi',
+  START_LINK: '🔗 Sayt orqali botga ulanish (/start code)',
+  LANG_CHANGE: '🌐 Bot tilini o‘zgartirdi',
+  ABOUT: 'ℹ️ Platforma haqida (/about / /help)',
+  COMMAND: '⌨️ Buyruq yubordi',
+  MESSAGE: '💬 Botga xabar yozdi',
+  UNAUTHORIZED_ADMIN_ATTEMPT: '🚫 RUXSATSIZ ADMIN PANEL URINISHI!',
+};
+
+async function logAndAlertBotEvent(params: {
+  chatId: string;
+  username?: string;
+  firstName?: string;
+  lastName?: string;
+  languageCode?: string;
+  eventType: string;
+  actionText: string;
+  sessionCode?: string;
+}): Promise<void> {
+  const owner = isTelegramOwner(params.chatId);
+  try {
+    await dbQuery(
+      `INSERT INTO telegram_bot_events (
+         chat_id, telegram_username, first_name, last_name, language_code,
+         event_type, action_text, session_code, is_owner
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        params.chatId,
+        (params.username || '').trim(),
+        (params.firstName || '').trim(),
+        (params.lastName || '').trim(),
+        (params.languageCode || 'uz').trim(),
+        params.eventType,
+        params.actionText.slice(0, 500),
+        (params.sessionCode || '').trim(),
+        owner,
+      ]
+    );
+  } catch {
+    // Do not break user flow if migration isn't applied yet
+  }
+
+  const ownerChatId = getTelegramOwnerChatId();
+  if (!ownerChatId || owner) return;
+
+  const fullName = [params.firstName, params.lastName].filter(Boolean).join(' ').trim() || 'Noma’lum';
+  const userTag = params.username ? `@${escapeTgHtml(params.username)}` : '<i>username yo‘q</i>';
+  const badge = EVENT_LABELS_UZ[params.eventType] || escapeTgHtml(params.eventType);
+  const timeStr = formatTashkentDateTime(new Date());
+
+  const alertHtml =
+    `${badge}\n\n` +
+    `<blockquote>👤 <b>Foydalanuvchi:</b> ${escapeTgHtml(fullName)} (${userTag})\n` +
+    `🆔 <b>Chat ID:</b> <code>${escapeTgHtml(params.chatId)}</code>\n` +
+    `📌 <b>Harakat:</b> <code>${escapeTgHtml(params.actionText.slice(0, 180))}</code>\n` +
+    (params.sessionCode ? `🔑 <b>Sessiya:</b> <code>${escapeTgHtml(params.sessionCode)}</code>\n` : '') +
+    `🕒 <b>Vaqt:</b> ${escapeTgHtml(timeStr)}</blockquote>`;
+
+  await sendTelegramMessage(ownerChatId, alertHtml, {
+    parseMode: 'HTML',
+    replyMarkup: {
+      inline_keyboard: [[{ text: '🔐 Admin Panelni ochish', callback_data: 'admin:open' }]],
+    },
+  });
+}
+
+async function sendOrEditAdminMessage(
+  chatId: string,
+  text: string,
+  replyMarkup: Record<string, unknown>,
+  editMessageId?: number
+): Promise<void> {
+  if (editMessageId) {
+    const edited = await callTelegramMethod('editMessageText', {
+      chat_id: chatId,
+      message_id: editMessageId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+    if (edited) return;
+  }
+  await sendTelegramMessage(chatId, text, {
+    parseMode: 'HTML',
+    replyMarkup,
+  });
+}
+
+function adminHomeKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        { text: '📊 Statistika', callback_data: 'admin:stats' },
+        { text: '📜 Oxirgi harakatlar', callback_data: 'admin:recent:0' },
+      ],
+      [
+        { text: '👥 Foydalanuvchilar', callback_data: 'admin:users:0' },
+        { text: '🌐 Sayt Admin Paneli', callback_data: 'admin:weblink' },
+      ],
+      [{ text: '🔄 Yangilash', callback_data: 'admin:menu' }],
+    ],
+  };
+}
+
+async function renderAdminMenu(chatId: string, editMessageId?: number): Promise<void> {
+  const statsRes = await dbQuery<{
+    total_events: string;
+    unique_users: string;
+    total_starts: string;
+    today_events: string;
+  }>(
+    `SELECT
+       COUNT(*)::text AS total_events,
+       COUNT(DISTINCT chat_id) FILTER (WHERE is_owner = FALSE)::text AS unique_users,
+       COUNT(*) FILTER (WHERE event_type IN ('START', 'START_LINK') AND is_owner = FALSE)::text AS total_starts,
+       COUNT(*) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()) AND is_owner = FALSE)::text AS today_events
+     FROM telegram_bot_events`
+  ).catch(() => ({
+    rows: [{ total_events: '0', unique_users: '0', total_starts: '0', today_events: '0' }],
+  }));
+
+  const s = statsRes.rows[0] ?? { total_events: '0', unique_users: '0', total_starts: '0', today_events: '0' };
+  const text =
+    `🔐 <b>SutHACCP Bot — Shaxsiy Admin Panel</b>\n` +
+    `<i>Faqat egasi (ID: ${escapeTgHtml(chatId)}) uchun ko‘rinadi</i>\n\n` +
+    `<blockquote>👥 <b>Unikal foydalanuvchilar:</b> ${s.unique_users} ta\n` +
+    `🟢 <b>Jami /start bosishlar:</b> ${s.total_starts} ta\n` +
+    `📅 <b>Bugungi harakatlar:</b> ${s.today_events} ta\n` +
+    `🧾 <b>Barcha qaydlar:</b> ${s.total_events} ta</blockquote>\n\n` +
+    `Kerakli bo‘limni tanlang:`;
+
+  await sendOrEditAdminMessage(chatId, text, adminHomeKeyboard(), editMessageId);
+}
+
+async function renderAdminStats(chatId: string, editMessageId?: number): Promise<void> {
+  const [evRes, tenantRes] = await Promise.all([
+    dbQuery<{
+      unique_users: string;
+      total_starts: string;
+      linked_starts: string;
+      today_users: string;
+      unauth_attempts: string;
+    }>(
+      `SELECT
+         COUNT(DISTINCT chat_id) FILTER (WHERE is_owner = FALSE)::text AS unique_users,
+         COUNT(*) FILTER (WHERE event_type IN ('START', 'START_LINK') AND is_owner = FALSE)::text AS total_starts,
+         COUNT(*) FILTER (WHERE event_type = 'START_LINK' AND is_owner = FALSE)::text AS linked_starts,
+         COUNT(DISTINCT chat_id) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()) AND is_owner = FALSE)::text AS today_users,
+         COUNT(*) FILTER (WHERE event_type = 'UNAUTHORIZED_ADMIN_ATTEMPT')::text AS unauth_attempts
+       FROM telegram_bot_events`
+    ).catch(() => ({
+      rows: [{ unique_users: '0', total_starts: '0', linked_starts: '0', today_users: '0', unauth_attempts: '0' }],
+    })),
+    dbQuery<{ tenants: string; pending: string; users: string }>(
+      `SELECT
+         (SELECT COUNT(*)::text FROM tenants) AS tenants,
+         (SELECT COUNT(*)::text FROM registration_requests WHERE status = 'PENDING') AS pending,
+         (SELECT COUNT(*)::text FROM users) AS users`
+    ).catch(() => ({ rows: [{ tenants: '0', pending: '0', users: '0' }] })),
+  ]);
+
+  const e = evRes.rows[0];
+  const t = tenantRes.rows[0];
+  const text =
+    `📊 <b>Bot va Platforma Statistikasi</b>\n\n` +
+    `<blockquote>👥 <b>Bot foydalanuvchilari:</b> ${e.unique_users} nafar\n` +
+    `🟢 <b>Jami /start bosishlar:</b> ${e.total_starts} marta\n` +
+    `🔗 <b>Sayt havolasi orqali /start:</b> ${e.linked_starts} marta\n` +
+    `📅 <b>Bugun kirganlar:</b> ${e.today_users} nafar\n` +
+    `🚫 <b>Ruxsatsiz admin urinishi:</b> ${e.unauth_attempts} ta</blockquote>\n\n` +
+    `<blockquote>🏢 <b>Platformadagi korxonalar:</b> ${t.tenants} ta\n` +
+    `⏳ <b>Kutilayotgan so‘rovlar:</b> ${t.pending} ta\n` +
+    `👤 <b>Sayt foydalanuvchilari:</b> ${t.users} nafar</blockquote>\n\n` +
+    `🕒 Yangilandi: ${escapeTgHtml(formatTashkentDateTime(new Date()))}`;
+
+  await sendOrEditAdminMessage(
+    chatId,
+    text,
+    {
+      inline_keyboard: [
+        [
+          { text: '🔄 Yangilash', callback_data: 'admin:stats' },
+          { text: '⬅️ Orqaga', callback_data: 'admin:menu' },
+        ],
+      ],
+    },
+    editMessageId
+  );
+}
+
+async function renderAdminRecent(chatId: string, page: number, editMessageId?: number): Promise<void> {
+  const safePage = Math.max(0, page);
+  const pageSize = 8;
+  const offset = safePage * pageSize;
+
+  const res = await dbQuery<{
+    chat_id: string;
+    telegram_username: string;
+    first_name: string;
+    last_name: string;
+    event_type: string;
+    action_text: string;
+    created_at: string;
+  }>(
+    `SELECT chat_id, telegram_username, first_name, last_name, event_type, action_text, created_at
+     FROM telegram_bot_events
+     WHERE is_owner = FALSE
+     ORDER BY created_at DESC
+     LIMIT $1 OFFSET $2`,
+    [pageSize + 1, offset]
+  ).catch(() => ({ rows: [] }));
+
+  const hasNext = res.rows.length > pageSize;
+  const items = res.rows.slice(0, pageSize);
+
+  const lines = items.map((r, idx) => {
+    const num = offset + idx + 1;
+    const name = [r.first_name, r.last_name].filter(Boolean).join(' ').trim() || 'Noma’lum';
+    const tag = r.telegram_username ? ` (@${escapeTgHtml(r.telegram_username)})` : '';
+    const tm = formatTashkentDateTime(r.created_at);
+    return (
+      `<b>${num}.</b> ${escapeTgHtml(name)}${tag} [<code>${escapeTgHtml(r.chat_id)}</code>]\n` +
+      `   • ${escapeTgHtml(EVENT_LABELS_UZ[r.event_type] || r.event_type)}\n` +
+      `   • <code>${escapeTgHtml((r.action_text || '').slice(0, 80))}</code> — <i>${escapeTgHtml(tm)}</i>`
+    );
+  });
+
+  const text =
+    `📜 <b>Oxirgi harakatlar (${safePage + 1}-sahifa)</b>\n\n` +
+    (lines.length > 0 ? lines.join('\n\n') : '<i>Hozircha boshqa foydalanuvchilar harakati yo‘q.</i>');
+
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `admin:recent:${safePage - 1}` });
+  if (hasNext) navRow.push({ text: 'Keyingi ➡️', callback_data: `admin:recent:${safePage + 1}` });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) keyboard.push(navRow);
+  keyboard.push([
+    { text: '🔄 Yangilash', callback_data: `admin:recent:${safePage}` },
+    { text: '🏠 Menyu', callback_data: 'admin:menu' },
+  ]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
+}
+
+async function renderAdminUsers(chatId: string, page: number, editMessageId?: number): Promise<void> {
+  const safePage = Math.max(0, page);
+  const pageSize = 8;
+  const offset = safePage * pageSize;
+
+  const res = await dbQuery<{
+    chat_id: string;
+    telegram_username: string;
+    first_name: string;
+    last_name: string;
+    events_count: string;
+    last_seen_at: string;
+    last_action: string;
+  }>(
+    `SELECT
+       chat_id,
+       MAX(telegram_username) AS telegram_username,
+       MAX(first_name) AS first_name,
+       MAX(last_name) AS last_name,
+       COUNT(*)::text AS events_count,
+       MAX(created_at)::text AS last_seen_at,
+       (ARRAY_AGG(action_text ORDER BY created_at DESC))[1] AS last_action
+     FROM telegram_bot_events
+     WHERE is_owner = FALSE
+     GROUP BY chat_id
+     ORDER BY MAX(created_at) DESC
+     LIMIT $1 OFFSET $2`,
+    [pageSize + 1, offset]
+  ).catch(() => ({ rows: [] }));
+
+  const hasNext = res.rows.length > pageSize;
+  const items = res.rows.slice(0, pageSize);
+
+  const lines = items.map((u, idx) => {
+    const num = offset + idx + 1;
+    const name = [u.first_name, u.last_name].filter(Boolean).join(' ').trim() || 'Noma’lum';
+    const tag = u.telegram_username ? ` (@${escapeTgHtml(u.telegram_username)})` : '';
+    const tm = formatTashkentDateTime(u.last_seen_at);
+    return (
+      `<b>${num}.</b> ${escapeTgHtml(name)}${tag}\n` +
+      `   🆔 <code>${escapeTgHtml(u.chat_id)}</code> | Harakat: <b>${u.events_count}</b> ta\n` +
+      `   🕒 Oxirgi: <i>${escapeTgHtml(tm)}</i> (<code>${escapeTgHtml((u.last_action || '').slice(0, 40))}</code>)`
+    );
+  });
+
+  const text =
+    `👥 <b>Bot foydalanuvchilari (${safePage + 1}-sahifa)</b>\n\n` +
+    (lines.length > 0 ? lines.join('\n\n') : '<i>Hozircha boshqa foydalanuvchi kirmagan.</i>');
+
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `admin:users:${safePage - 1}` });
+  if (hasNext) navRow.push({ text: 'Keyingi ➡️', callback_data: `admin:users:${safePage + 1}` });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) keyboard.push(navRow);
+  keyboard.push([
+    { text: '🔄 Yangilash', callback_data: `admin:users:${safePage}` },
+    { text: '🏠 Menyu', callback_data: 'admin:menu' },
+  ]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
+}
+
+async function sendAdminWebLink(chatId: string, editMessageId?: number): Promise<void> {
+  const rawToken = generateOpaqueToken(24);
+  const tokenHash = sha256Hex(rawToken);
+  const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+
+  await dbQuery(
+    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
+     VALUES ($1, 'WEB_LINK', $2, $3)`,
+    [chatId, tokenHash, expiresAt]
+  );
+
+  const link = `${getPublicSiteBaseUrl()}/owner/bot?token=${rawToken}`;
+  const text =
+    `🌐 <b>Saytdagi Shaxsiy Bot Admin Paneli</b>\n\n` +
+    `Bu havola faqat siz uchun (10 daqiqa amal qiladi, 1 martalik):\n` +
+    `<code>${escapeTgHtml(link)}</code>\n\n` +
+    `🔒 Boshqa foydalanuvchilarga bu sahifa ko‘rinmaydi va ular kira olmaydi.`;
+
+  const keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [];
+  if (link.startsWith('https://')) {
+    keyboard.push([{ text: '🚀 Sayt Admin Panelini ochish', url: link }]);
+  }
+  keyboard.push([{ text: '⬅️ Admin Menyuga qaytish', callback_data: 'admin:menu' }]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
+}
+
+/**
+ * Processes a single Telegram update (from either webhook or `getUpdates` polling).
+ */
+export async function processTelegramUpdate(
+  upd: TelegramUpdate,
+  options?: { fromWebhook?: boolean }
+): Promise<void> {
+  if (!isTelegramBotEnabled()) return;
+
+  if (options?.fromWebhook && typeof upd.update_id === 'number') {
+    const stateRes = await dbQuery<{ last_update_id: string | number }>(
+      `SELECT last_update_id FROM telegram_bot_state WHERE id = 1 LIMIT 1`
+    ).catch(() => ({ rows: [] as Array<{ last_update_id: string | number }> }));
+    const lastId = Number(stateRes.rows[0]?.last_update_id || 0);
+    if (upd.update_id <= lastId) return;
+    await dbQuery(
+      `INSERT INTO telegram_bot_state (id, last_update_id) VALUES (1, $1)
+       ON CONFLICT (id) DO UPDATE SET last_update_id = GREATEST(telegram_bot_state.last_update_id, EXCLUDED.last_update_id)`,
+      [upd.update_id]
+    ).catch(() => undefined);
+  }
+
+  // 1. Handle inline button clicks
+  if (upd.callback_query) {
+    const cq = upd.callback_query;
+    const data = (cq.data || '').trim();
+    const chatId = String(cq.message?.chat?.id ?? cq.from.id);
+    const messageId = cq.message?.message_id;
+    const firstName = (cq.from.first_name || '').trim();
+    const lastName = (cq.from.last_name || '').trim();
+    const username = (cq.from.username || '').trim();
+
+    if (data.startsWith('admin:')) {
+      if (!isTelegramOwner(chatId)) {
+        await callTelegramMethod('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: 'Ruxsat berilmagan.',
+          show_alert: true,
+        });
+        await logAndAlertBotEvent({
+          chatId,
+          username,
+          firstName,
+          lastName,
+          languageCode: cq.from.language_code,
+          eventType: 'UNAUTHORIZED_ADMIN_ATTEMPT',
+          actionText: `callback:${data}`,
+        });
+        return;
+      }
+
+      await callTelegramMethod('answerCallbackQuery', { callback_query_id: cq.id });
+      if (data === 'admin:open') {
+        await renderAdminMenu(chatId);
+      } else if (data === 'admin:menu') {
+        await renderAdminMenu(chatId, messageId);
+      } else if (data === 'admin:stats') {
+        await renderAdminStats(chatId, messageId);
+      } else if (data.startsWith('admin:recent:')) {
+        await renderAdminRecent(chatId, Number(data.slice('admin:recent:'.length)) || 0, messageId);
+      } else if (data.startsWith('admin:users:')) {
+        await renderAdminUsers(chatId, Number(data.slice('admin:users:'.length)) || 0, messageId);
+      } else if (data === 'admin:weblink') {
+        await sendAdminWebLink(chatId, messageId);
+      }
+      return;
+    }
+
+    if (data.startsWith('set_lang:')) {
+      const chosen = normalizeTelegramLang(data.slice('set_lang:'.length));
+      await setTelegramChatLang(chatId, chosen);
+      await callTelegramMethod('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: LANG_SELECTED_TOAST[chosen],
+      });
+
+      await logAndAlertBotEvent({
+        chatId,
+        username,
+        firstName,
+        lastName,
+        languageCode: chosen,
+        eventType: 'LANG_CHANGE',
+        actionText: `Til: ${chosen.toUpperCase()}`,
+      });
+
+      const linkedRes = await dbQuery<{ session_code: string }>(
+        `SELECT session_code FROM telegram_verifications WHERE chat_id = $1 AND verified = TRUE LIMIT 1`,
+        [chatId]
+      );
+      const isLinked = Boolean(linkedRes.rows[0]);
+      await sendTelegramMessage(chatId, buildWelcomeText(chosen, firstName, isLinked), {
+        parseMode: 'HTML',
+        stickerId: TELEGRAM_STICKERS.THUMBS_UP,
+        replyMarkup: buildLanguageKeyboard(chosen, chatId),
+      });
+    } else {
+      await callTelegramMethod('answerCallbackQuery', { callback_query_id: cq.id });
+    }
+    return;
+  }
+
+  // 2. Handle incoming messages / commands
+  const text = (upd.message?.text || '').trim();
+  const chatIdNum = upd.message?.chat?.id ?? upd.message?.from?.id;
+  if (!text || !chatIdNum) return;
+
+  const chatId = String(chatIdNum);
+  const tgUsername = (upd.message?.from?.username || upd.message?.chat?.username || '').trim();
+  const firstName = (upd.message?.from?.first_name || upd.message?.chat?.first_name || '').trim();
+  const lastName = (upd.message?.from?.last_name || upd.message?.chat?.last_name || '').trim();
+
+  // Check existing saved preference; if none, check Telegram client's language_code once or default 'uz'
+  const prefRes = await dbQuery<{ lang: string }>(
+    `SELECT lang FROM telegram_chat_prefs WHERE chat_id = $1 LIMIT 1`,
+    [chatId]
+  );
+  const activeLang: TelegramLang = prefRes.rows[0]
+    ? normalizeTelegramLang(prefRes.rows[0].lang)
+    : normalizeTelegramLang(
+        upd.message?.from?.language_code === 'ru'
+          ? 'ru'
+          : upd.message?.from?.language_code === 'en'
+            ? 'en'
+            : 'uz'
+      );
+  if (!prefRes.rows[0]) {
+    await setTelegramChatLang(chatId, activeLang);
+  }
+
+  if (text === '/admin' || text.startsWith('/admin@') || text === '/panel' || text.startsWith('/panel@')) {
+    if (!isTelegramOwner(chatId)) {
+      await logAndAlertBotEvent({
+        chatId,
+        username: tgUsername,
+        firstName,
+        lastName,
+        languageCode: activeLang,
+        eventType: 'UNAUTHORIZED_ADMIN_ATTEMPT',
+        actionText: text,
+      });
+      await sendTelegramMessage(chatId, buildWelcomeText(activeLang, firstName, false), {
+        parseMode: 'HTML',
+        replyMarkup: buildLanguageKeyboard(activeLang, chatId),
+      });
+      return;
+    }
+    await renderAdminMenu(chatId);
+    return;
+  }
+
+  const startMatch = text.match(/^\/start(?:@\w+)?\s+([A-Za-z0-9_-]{6,64})$/);
+  const matchedCode = startMatch
+    ? startMatch[1]
+    : /^reg_[a-f0-9]{8,32}$/i.test(text)
+      ? text
+      : '';
+
+  if (matchedCode) {
+    const updated = await dbQuery<{ session_code: string; verified: boolean }>(
+      `UPDATE telegram_verifications
+       SET chat_id = $1,
+           telegram_username = $2,
+           first_name = $3,
+           verified = TRUE,
+           verified_at = COALESCE(verified_at, NOW())
+       WHERE session_code = $4 AND verified = FALSE
+       RETURNING session_code, verified`,
+      [chatId, tgUsername, firstName, matchedCode]
+    );
+    await logAndAlertBotEvent({
+      chatId,
+      username: tgUsername,
+      firstName,
+      lastName,
+      languageCode: activeLang,
+      eventType: 'START_LINK',
+      actionText: text,
+      sessionCode: matchedCode,
+    });
+    if (updated.rows[0]) {
+      await sendTelegramMessage(chatId, buildWelcomeText(activeLang, firstName, true), {
+        parseMode: 'HTML',
+        stickerId: TELEGRAM_STICKERS.WELCOME,
+        replyMarkup: buildLanguageKeyboard(activeLang, chatId),
+      });
+    }
+    return;
+  }
+
+  if (text === '/lang' || text.startsWith('/lang@')) {
+    await logAndAlertBotEvent({
+      chatId,
+      username: tgUsername,
+      firstName,
+      lastName,
+      languageCode: activeLang,
+      eventType: 'COMMAND',
+      actionText: text,
+    });
+    await sendTelegramMessage(
+      chatId,
+      `🌐 <b>Tilni tanlang / Выберите язык / Choose language:</b>`,
+      {
+        parseMode: 'HTML',
+        replyMarkup: buildLanguageKeyboard(activeLang, chatId),
+      }
+    );
+    return;
+  }
+
+  if (text === '/about' || text.startsWith('/about@') || text === '/help' || text.startsWith('/help@')) {
+    await logAndAlertBotEvent({
+      chatId,
+      username: tgUsername,
+      firstName,
+      lastName,
+      languageCode: activeLang,
+      eventType: 'ABOUT',
+      actionText: text,
+    });
+    await sendTelegramMessage(chatId, buildAboutText(activeLang), {
+      parseMode: 'HTML',
+      stickerId: TELEGRAM_STICKERS.INFO,
+      replyMarkup: buildLanguageKeyboard(activeLang, chatId),
+    });
+    return;
+  }
+
+  if (text === '/start' || text.startsWith('/start@')) {
+    await logAndAlertBotEvent({
+      chatId,
+      username: tgUsername,
+      firstName,
+      lastName,
+      languageCode: activeLang,
+      eventType: 'START',
+      actionText: text,
+    });
+    await sendTelegramMessage(chatId, buildWelcomeText(activeLang, firstName, false), {
+      parseMode: 'HTML',
+      stickerId: TELEGRAM_STICKERS.WELCOME,
+      replyMarkup: buildLanguageKeyboard(activeLang, chatId),
+    });
+    return;
+  }
+
+  await logAndAlertBotEvent({
+    chatId,
+    username: tgUsername,
+    firstName,
+    lastName,
+    languageCode: activeLang,
+    eventType: text.startsWith('/') ? 'COMMAND' : 'MESSAGE',
+    actionText: text,
+  });
+}
+
 let inFlightTelegramPoll: Promise<void> | null = null;
 let lastTelegramPollAt = 0;
 
 /**
  * Polls pending Telegram updates once (coalesced & throttled to prevent stacking network waits/DB locks),
- * handles language switching (`set_lang:uz|ru|en`), `/start <code...>`, `/lang`, `/about`, `/help`.
+ * handles language switching (`set_lang:uz|ru|en`), `/start <code...>`, `/lang`, `/about`, `/help`, `/admin`.
  */
 export async function pollTelegramUpdates(): Promise<void> {
   if (!isTelegramBotEnabled()) return;
@@ -285,129 +919,14 @@ async function runPollTelegramUpdatesOnce(): Promise<void> {
 
     for (const upd of updates) {
       if (upd.update_id > maxSeenId) maxSeenId = upd.update_id;
-
-      // 1. Handle inline language button clicks
-      if (upd.callback_query) {
-        const cq = upd.callback_query;
-        const data = (cq.data || '').trim();
-        const chatId = String(cq.message?.chat?.id ?? cq.from.id);
-        const firstName = (cq.from.first_name || '').trim();
-
-        if (data.startsWith('set_lang:')) {
-          const chosen = normalizeTelegramLang(data.slice('set_lang:'.length));
-          await setTelegramChatLang(chatId, chosen);
-          await callTelegramMethod('answerCallbackQuery', {
-            callback_query_id: cq.id,
-            text: LANG_SELECTED_TOAST[chosen],
-          });
-
-          const linkedRes = await dbQuery<{ session_code: string }>(
-            `SELECT session_code FROM telegram_verifications WHERE chat_id = $1 AND verified = TRUE LIMIT 1`,
-            [chatId]
-          );
-          const isLinked = Boolean(linkedRes.rows[0]);
-          await sendTelegramMessage(chatId, buildWelcomeText(chosen, firstName, isLinked), {
-            parseMode: 'HTML',
-            stickerId: TELEGRAM_STICKERS.THUMBS_UP,
-            replyMarkup: buildLanguageKeyboard(chosen),
-          });
-        } else {
-          await callTelegramMethod('answerCallbackQuery', { callback_query_id: cq.id });
-        }
-        continue;
-      }
-
-      // 2. Handle incoming messages / commands
-      const text = (upd.message?.text || '').trim();
-      const chatIdNum = upd.message?.chat?.id ?? upd.message?.from?.id;
-      if (!text || !chatIdNum) continue;
-
-      const chatId = String(chatIdNum);
-      const tgUsername = (upd.message?.from?.username || upd.message?.chat?.username || '').trim();
-      const firstName = (upd.message?.from?.first_name || upd.message?.chat?.first_name || '').trim();
-
-      // Check existing saved preference; if none, check Telegram client's language_code once or default 'uz'
-      const prefRes = await dbQuery<{ lang: string }>(
-        `SELECT lang FROM telegram_chat_prefs WHERE chat_id = $1 LIMIT 1`,
-        [chatId]
-      );
-      let activeLang: TelegramLang = prefRes.rows[0]
-        ? normalizeTelegramLang(prefRes.rows[0].lang)
-        : normalizeTelegramLang(
-            upd.message?.from?.language_code === 'ru'
-              ? 'ru'
-              : upd.message?.from?.language_code === 'en'
-                ? 'en'
-                : 'uz'
-          );
-      if (!prefRes.rows[0]) {
-        await setTelegramChatLang(chatId, activeLang);
-      }
-
-      const startMatch = text.match(/^\/start(?:@\w+)?\s+([A-Za-z0-9_-]{6,64})$/);
-      const matchedCode = startMatch
-        ? startMatch[1]
-        : /^reg_[a-f0-9]{8,32}$/i.test(text)
-          ? text
-          : '';
-
-      if (matchedCode) {
-        const updated = await dbQuery<{ session_code: string; verified: boolean }>(
-          `UPDATE telegram_verifications
-           SET chat_id = $1,
-               telegram_username = $2,
-               first_name = $3,
-               verified = TRUE,
-               verified_at = COALESCE(verified_at, NOW())
-           WHERE session_code = $4 AND verified = FALSE
-           RETURNING session_code, verified`,
-          [chatId, tgUsername, firstName, matchedCode]
-        );
-        if (updated.rows[0]) {
-          await sendTelegramMessage(chatId, buildWelcomeText(activeLang, firstName, true), {
-            parseMode: 'HTML',
-            stickerId: TELEGRAM_STICKERS.WELCOME,
-            replyMarkup: buildLanguageKeyboard(activeLang),
-          });
-        }
-        continue;
-      }
-
-      if (text === '/lang' || text.startsWith('/lang@')) {
-        await sendTelegramMessage(
-          chatId,
-          `🌐 <b>Tilni tanlang / Выберите язык / Choose language:</b>`,
-          {
-            parseMode: 'HTML',
-            replyMarkup: buildLanguageKeyboard(activeLang),
-          }
-        );
-        continue;
-      }
-
-      if (text === '/about' || text.startsWith('/about@') || text === '/help' || text.startsWith('/help@')) {
-        await sendTelegramMessage(chatId, buildAboutText(activeLang), {
-          parseMode: 'HTML',
-          stickerId: TELEGRAM_STICKERS.INFO,
-          replyMarkup: buildLanguageKeyboard(activeLang),
-        });
-        continue;
-      }
-
-      if (text === '/start' || text.startsWith('/start@')) {
-        await sendTelegramMessage(chatId, buildWelcomeText(activeLang, firstName, false), {
-          parseMode: 'HTML',
-          stickerId: TELEGRAM_STICKERS.WELCOME,
-          replyMarkup: buildLanguageKeyboard(activeLang),
-        });
-      }
+      await processTelegramUpdate(upd);
     }
 
     if (maxSeenId > lastUpdateId) {
       await dbQuery(`UPDATE telegram_bot_state SET last_update_id = $1 WHERE id = 1`, [maxSeenId]);
     }
   } catch {
-    // Offline / network error — fail safely
+    // Offline / network / webhook-active error — fail safely
   } finally {
     clearTimeout(timer);
   }
@@ -722,4 +1241,147 @@ export async function notifyTenantTelegramAlert(
   } catch {
     // Non-blocking alert failure
   }
+}
+
+/**
+ * Generates a 6-digit one-time code and sends it exclusively to the bot owner's Telegram account.
+ */
+export async function issueOwnerTelegramOtp(siteBaseUrl?: string): Promise<boolean> {
+  if (!isTelegramBotEnabled()) return false;
+  const ownerChatId = getTelegramOwnerChatId();
+  if (!ownerChatId) return false;
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const tokenHash = sha256Hex(`otp:${code}`);
+  const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+
+  await dbQuery(
+    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
+     VALUES ($1, 'OTP', $2, $3)`,
+    [ownerChatId, tokenHash, expiresAt]
+  );
+
+  const originText = siteBaseUrl ? `\n🌐 Manzil: <code>${escapeTgHtml(siteBaseUrl)}/owner/bot</code>` : '';
+  const msg =
+    `🔐 <b>Saytdagi Bot Admin Paneliga kirish kodi</b>\n\n` +
+    `<blockquote>🔑 <b>Tasdiqlash kodi:</b> <code>${code}</code>\n` +
+    `⏳ <b>Amal qilish muddati:</b> 5 daqiqa${originText}</blockquote>\n\n` +
+    `⚠️ Agar bu so‘rovni siz yubormagan bo‘lsangiz, kodni hech kimga bermang.`;
+
+  return sendTelegramMessage(ownerChatId, msg, { parseMode: 'HTML' });
+}
+
+export async function verifyOwnerOtpOrToken(params: {
+  kind: 'OTP' | 'WEB_LINK';
+  secret: string;
+}): Promise<{ ok: boolean; sessionToken?: string; expiresAt?: Date }> {
+  const clean = (params.secret || '').trim();
+  if (!clean) return { ok: false };
+  const ownerChatId = getTelegramOwnerChatId();
+  if (!ownerChatId) return { ok: false };
+
+  const lookupHash = params.kind === 'OTP' ? sha256Hex(`otp:${clean}`) : sha256Hex(clean);
+  const res = await dbQuery<{ id: string }>(
+    `UPDATE telegram_owner_auth
+     SET used_at = NOW()
+     WHERE id = (
+       SELECT id FROM telegram_owner_auth
+       WHERE owner_chat_id = $1
+         AND kind = $2
+         AND token_hash = $3
+         AND used_at IS NULL
+         AND expires_at > NOW()
+       ORDER BY created_at DESC
+       LIMIT 1
+     )
+     RETURNING id`,
+    [ownerChatId, params.kind, lookupHash]
+  );
+
+  if (!res.rows[0]) return { ok: false };
+
+  const rawSession = generateOpaqueToken(32);
+  const sessionHash = sha256Hex(rawSession);
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60_000);
+
+  await dbQuery(
+    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
+     VALUES ($1, 'WEB_SESSION', $2, $3)`,
+    [ownerChatId, sessionHash, expiresAt.toISOString()]
+  );
+
+  return { ok: true, sessionToken: rawSession, expiresAt };
+}
+
+export async function getOwnerSession(rawSession?: string | null): Promise<{ ownerChatId: string } | null> {
+  const clean = (rawSession || '').trim();
+  if (!clean) return null;
+  const ownerChatId = getTelegramOwnerChatId();
+  if (!ownerChatId) return null;
+
+  const res = await dbQuery<{ owner_chat_id: string }>(
+    `SELECT owner_chat_id
+     FROM telegram_owner_auth
+     WHERE owner_chat_id = $1
+       AND kind = 'WEB_SESSION'
+       AND token_hash = $2
+       AND used_at IS NULL
+       AND expires_at > NOW()
+     LIMIT 1`,
+    [ownerChatId, sha256Hex(clean)]
+  );
+  if (!res.rows[0]) return null;
+  return { ownerChatId: res.rows[0].owner_chat_id };
+}
+
+export async function revokeOwnerSession(rawSession?: string | null): Promise<void> {
+  const clean = (rawSession || '').trim();
+  if (!clean) return;
+  await dbQuery(
+    `UPDATE telegram_owner_auth SET used_at = NOW()
+     WHERE kind = 'WEB_SESSION' AND token_hash = $1 AND used_at IS NULL`,
+    [sha256Hex(clean)]
+  );
+}
+
+export async function getTelegramWebhookInfo(): Promise<{
+  url: string;
+  pendingUpdateCount: number;
+  lastErrorMessage: string;
+} | null> {
+  const apiUrl = getTelegramApiUrl('getWebhookInfo');
+  if (!apiUrl) return null;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4000);
+  try {
+    const res = await fetch(apiUrl, { signal: ac.signal, cache: 'no-store' });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      ok?: boolean;
+      result?: { url?: string; pending_update_count?: number; last_error_message?: string };
+    };
+    if (!json.ok || !json.result) return null;
+    return {
+      url: json.result.url || '',
+      pendingUpdateCount: Number(json.result.pending_update_count || 0),
+      lastErrorMessage: json.result.last_error_message || '',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function setTelegramWebhookUrl(webhookUrl: string): Promise<boolean> {
+  const secret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  return callTelegramMethod('setWebhook', {
+    url: webhookUrl,
+    allowed_updates: ['message', 'callback_query'],
+    ...(secret ? { secret_token: secret } : {}),
+  });
+}
+
+export async function deleteTelegramWebhook(): Promise<boolean> {
+  return callTelegramMethod('deleteWebhook', { drop_pending_updates: false });
 }
