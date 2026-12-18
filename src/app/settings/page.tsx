@@ -4,7 +4,6 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AppShell, type ClientUser } from '@/components/AppShell';
 import { StatusBadge } from '@/components/StatusBadge';
-import { AdminTelegramConnectCard } from '@/components/AdminTelegramConnectCard';
 import {
   Building2,
   Users,
@@ -455,8 +454,6 @@ function SettingsContent({ user }: { user: ClientUser }) {
             </Link>
           </div>
 
-          <AdminTelegramConnectCard />
-
           <div className="rounded-2xl border border-gray-200 bg-white p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -683,7 +680,6 @@ function SettingsContent({ user }: { user: ClientUser }) {
       ) : (
         profile && (
           <div className="space-y-5">
-            {canManageTenant && <AdminTelegramConnectCard />}
             <div className="rounded-2xl border border-gray-200 bg-white p-5">
               <div className="flex items-center gap-2 text-base font-bold text-gray-900">
                 <Building2 className="h-5 w-5 text-[#185FA5]" />

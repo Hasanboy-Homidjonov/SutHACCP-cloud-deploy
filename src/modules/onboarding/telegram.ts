@@ -1,6 +1,4 @@
-import crypto from 'crypto';
 import { dbQuery } from '@/db/client';
-import { generateOpaqueToken, sha256Hex } from '@/modules/auth/password';
 
 export type TelegramLang = 'uz' | 'ru' | 'en';
 
@@ -63,14 +61,6 @@ export function getTelegramOwnerChatId(): string {
 export function isTelegramOwner(chatId: string): boolean {
   const ownerId = getTelegramOwnerChatId();
   return Boolean(ownerId) && String(chatId || '').trim() === ownerId;
-}
-
-export function getPublicSiteBaseUrl(): string {
-  const explicit = process.env.APP_URL?.trim() || process.env.NEXT_PUBLIC_APP_URL?.trim();
-  if (explicit) return explicit.replace(/\/$/, '');
-  const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN?.trim();
-  if (railwayDomain) return `https://${railwayDomain.replace(/^https?:\/\//, '').replace(/\/$/, '')}`;
-  return 'https://suthaccp-iot-production.up.railway.app';
 }
 
 function formatTashkentDateTime(input: Date | string = new Date()): string {
@@ -378,9 +368,8 @@ function adminHomeKeyboard() {
       ],
       [
         { text: '👥 Foydalanuvchilar', callback_data: 'admin:users:0' },
-        { text: '🌐 Sayt Admin Paneli', callback_data: 'admin:weblink' },
+        { text: '🔄 Yangilash', callback_data: 'admin:menu' },
       ],
-      [{ text: '🔄 Yangilash', callback_data: 'admin:menu' }],
     ],
   };
 }
@@ -589,33 +578,6 @@ async function renderAdminUsers(chatId: string, page: number, editMessageId?: nu
   await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
 }
 
-async function sendAdminWebLink(chatId: string, editMessageId?: number): Promise<void> {
-  const rawToken = generateOpaqueToken(24);
-  const tokenHash = sha256Hex(rawToken);
-  const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
-
-  await dbQuery(
-    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
-     VALUES ($1, 'WEB_LINK', $2, $3)`,
-    [chatId, tokenHash, expiresAt]
-  );
-
-  const link = `${getPublicSiteBaseUrl()}/owner/bot?token=${rawToken}`;
-  const text =
-    `🌐 <b>Saytdagi Shaxsiy Bot Admin Paneli</b>\n\n` +
-    `Bu havola faqat siz uchun (10 daqiqa amal qiladi, 1 martalik):\n` +
-    `<code>${escapeTgHtml(link)}</code>\n\n` +
-    `🔒 Boshqa foydalanuvchilarga bu sahifa ko‘rinmaydi va ular kira olmaydi.`;
-
-  const keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [];
-  if (link.startsWith('https://')) {
-    keyboard.push([{ text: '🚀 Sayt Admin Panelini ochish', url: link }]);
-  }
-  keyboard.push([{ text: '⬅️ Admin Menyuga qaytish', callback_data: 'admin:menu' }]);
-
-  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
-}
-
 /**
  * Processes a single Telegram update (from either webhook or `getUpdates` polling).
  */
@@ -678,8 +640,6 @@ export async function processTelegramUpdate(
         await renderAdminRecent(chatId, Number(data.slice('admin:recent:'.length)) || 0, messageId);
       } else if (data.startsWith('admin:users:')) {
         await renderAdminUsers(chatId, Number(data.slice('admin:users:'.length)) || 0, messageId);
-      } else if (data === 'admin:weblink') {
-        await sendAdminWebLink(chatId, messageId);
       }
       return;
     }
@@ -1241,147 +1201,4 @@ export async function notifyTenantTelegramAlert(
   } catch {
     // Non-blocking alert failure
   }
-}
-
-/**
- * Generates a 6-digit one-time code and sends it exclusively to the bot owner's Telegram account.
- */
-export async function issueOwnerTelegramOtp(siteBaseUrl?: string): Promise<boolean> {
-  if (!isTelegramBotEnabled()) return false;
-  const ownerChatId = getTelegramOwnerChatId();
-  if (!ownerChatId) return false;
-
-  const code = String(crypto.randomInt(100000, 999999));
-  const tokenHash = sha256Hex(`otp:${code}`);
-  const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
-
-  await dbQuery(
-    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
-     VALUES ($1, 'OTP', $2, $3)`,
-    [ownerChatId, tokenHash, expiresAt]
-  );
-
-  const originText = siteBaseUrl ? `\n🌐 Manzil: <code>${escapeTgHtml(siteBaseUrl)}/owner/bot</code>` : '';
-  const msg =
-    `🔐 <b>Saytdagi Bot Admin Paneliga kirish kodi</b>\n\n` +
-    `<blockquote>🔑 <b>Tasdiqlash kodi:</b> <code>${code}</code>\n` +
-    `⏳ <b>Amal qilish muddati:</b> 5 daqiqa${originText}</blockquote>\n\n` +
-    `⚠️ Agar bu so‘rovni siz yubormagan bo‘lsangiz, kodni hech kimga bermang.`;
-
-  return sendTelegramMessage(ownerChatId, msg, { parseMode: 'HTML' });
-}
-
-export async function verifyOwnerOtpOrToken(params: {
-  kind: 'OTP' | 'WEB_LINK';
-  secret: string;
-}): Promise<{ ok: boolean; sessionToken?: string; expiresAt?: Date }> {
-  const clean = (params.secret || '').trim();
-  if (!clean) return { ok: false };
-  const ownerChatId = getTelegramOwnerChatId();
-  if (!ownerChatId) return { ok: false };
-
-  const lookupHash = params.kind === 'OTP' ? sha256Hex(`otp:${clean}`) : sha256Hex(clean);
-  const res = await dbQuery<{ id: string }>(
-    `UPDATE telegram_owner_auth
-     SET used_at = NOW()
-     WHERE id = (
-       SELECT id FROM telegram_owner_auth
-       WHERE owner_chat_id = $1
-         AND kind = $2
-         AND token_hash = $3
-         AND used_at IS NULL
-         AND expires_at > NOW()
-       ORDER BY created_at DESC
-       LIMIT 1
-     )
-     RETURNING id`,
-    [ownerChatId, params.kind, lookupHash]
-  );
-
-  if (!res.rows[0]) return { ok: false };
-
-  const rawSession = generateOpaqueToken(32);
-  const sessionHash = sha256Hex(rawSession);
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60_000);
-
-  await dbQuery(
-    `INSERT INTO telegram_owner_auth (owner_chat_id, kind, token_hash, expires_at)
-     VALUES ($1, 'WEB_SESSION', $2, $3)`,
-    [ownerChatId, sessionHash, expiresAt.toISOString()]
-  );
-
-  return { ok: true, sessionToken: rawSession, expiresAt };
-}
-
-export async function getOwnerSession(rawSession?: string | null): Promise<{ ownerChatId: string } | null> {
-  const clean = (rawSession || '').trim();
-  if (!clean) return null;
-  const ownerChatId = getTelegramOwnerChatId();
-  if (!ownerChatId) return null;
-
-  const res = await dbQuery<{ owner_chat_id: string }>(
-    `SELECT owner_chat_id
-     FROM telegram_owner_auth
-     WHERE owner_chat_id = $1
-       AND kind = 'WEB_SESSION'
-       AND token_hash = $2
-       AND used_at IS NULL
-       AND expires_at > NOW()
-     LIMIT 1`,
-    [ownerChatId, sha256Hex(clean)]
-  );
-  if (!res.rows[0]) return null;
-  return { ownerChatId: res.rows[0].owner_chat_id };
-}
-
-export async function revokeOwnerSession(rawSession?: string | null): Promise<void> {
-  const clean = (rawSession || '').trim();
-  if (!clean) return;
-  await dbQuery(
-    `UPDATE telegram_owner_auth SET used_at = NOW()
-     WHERE kind = 'WEB_SESSION' AND token_hash = $1 AND used_at IS NULL`,
-    [sha256Hex(clean)]
-  );
-}
-
-export async function getTelegramWebhookInfo(): Promise<{
-  url: string;
-  pendingUpdateCount: number;
-  lastErrorMessage: string;
-} | null> {
-  const apiUrl = getTelegramApiUrl('getWebhookInfo');
-  if (!apiUrl) return null;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 4000);
-  try {
-    const res = await fetch(apiUrl, { signal: ac.signal, cache: 'no-store' });
-    if (!res.ok) return null;
-    const json = (await res.json()) as {
-      ok?: boolean;
-      result?: { url?: string; pending_update_count?: number; last_error_message?: string };
-    };
-    if (!json.ok || !json.result) return null;
-    return {
-      url: json.result.url || '',
-      pendingUpdateCount: Number(json.result.pending_update_count || 0),
-      lastErrorMessage: json.result.last_error_message || '',
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function setTelegramWebhookUrl(webhookUrl: string): Promise<boolean> {
-  const secret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-  return callTelegramMethod('setWebhook', {
-    url: webhookUrl,
-    allowed_updates: ['message', 'callback_query'],
-    ...(secret ? { secret_token: secret } : {}),
-  });
-}
-
-export async function deleteTelegramWebhook(): Promise<boolean> {
-  return callTelegramMethod('deleteWebhook', { drop_pending_updates: false });
 }
