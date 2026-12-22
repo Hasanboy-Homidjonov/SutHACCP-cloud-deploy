@@ -364,16 +364,17 @@ function adminHomeKeyboard() {
     inline_keyboard: [
       [
         { text: '📊 Statistika', callback_data: 'admin:stats' },
-        { text: '📜 Bot harakatlari', callback_data: 'admin:recent:0' },
+        { text: '📱 Qurilmalar', callback_data: 'admin:devices:0' },
       ],
       [
         { text: '🌐 Sayt tashriflari', callback_data: 'admin:site:0' },
         { text: '🔑 Sayt loginlari', callback_data: 'admin:logins:0' },
       ],
       [
-        { text: '👥 Bot foydalanuvchilari', callback_data: 'admin:users:0' },
-        { text: '🔄 Yangilash', callback_data: 'admin:menu' },
+        { text: '📜 Bot harakatlari', callback_data: 'admin:recent:0' },
+        { text: '👥 Bot odamlari', callback_data: 'admin:users:0' },
       ],
+      [{ text: '🔄 Yangilash', callback_data: 'admin:menu' }],
     ],
   };
 }
@@ -718,6 +719,14 @@ export async function trackSiteActivityAndAlert(params: {
   const ownerChatId = getTelegramOwnerChatId();
   if (!ownerChatId) return;
 
+  const devCountsRes = await dbQuery<{ total_devices: string; today_devices: string }>(
+    `SELECT
+       COUNT(DISTINCT visitor_id)::text AS total_devices,
+       COUNT(DISTINCT visitor_id) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()))::text AS today_devices
+     FROM site_visit_events`
+  ).catch(() => ({ rows: [{ total_devices: '1', today_devices: '1' }] }));
+  const devCounts = devCountsRes.rows[0] ?? { total_devices: '1', today_devices: '1' };
+
   const timeStr = formatTashkentDateTime(new Date());
   const title =
     params.eventType === 'LOGIN'
@@ -736,6 +745,7 @@ export async function trackSiteActivityAndAlert(params: {
     (params.screenSize ? `🖥 <b>Ekran:</b> ${escapeTgHtml(params.screenSize)}\n` : '') +
     `📍 <b>Sahifa:</b> <code>${escapeTgHtml(params.path || '/')}</code>\n` +
     `🌐 <b>IP:</b> <code>${escapeTgHtml(params.ipAddress || '—')}</code>\n` +
+    `📊 <b>Jami kirgan qurilmalar:</b> ${devCounts.total_devices} ta (bugun: ${devCounts.today_devices} ta)\n` +
     `🕒 <b>Vaqt:</b> ${escapeTgHtml(timeStr)}</blockquote>`;
 
   await sendTelegramMessage(ownerChatId, msg, {
@@ -744,6 +754,87 @@ export async function trackSiteActivityAndAlert(params: {
       inline_keyboard: [[{ text: '🔐 Admin Panelni ochish', callback_data: 'admin:open' }]],
     },
   });
+}
+
+async function renderAdminDevices(chatId: string, page: number, editMessageId?: number): Promise<void> {
+  const safePage = Math.max(0, page);
+  const pageSize = 6;
+  const offset = safePage * pageSize;
+
+  const [countRes, res] = await Promise.all([
+    dbQuery<{ total_devices: string; today_devices: string }>(
+      `SELECT
+         COUNT(DISTINCT visitor_id)::text AS total_devices,
+         COUNT(DISTINCT visitor_id) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()))::text AS today_devices
+       FROM site_visit_events`
+    ).catch(() => ({ rows: [{ total_devices: '0', today_devices: '0' }] })),
+    dbQuery<{
+      visitor_id: string;
+      device_type: string;
+      os_name: string;
+      browser_name: string;
+      screen_size: string;
+      ip_address: string;
+      hits_count: string;
+      logins_list: string;
+      last_seen_at: string;
+    }>(
+      `SELECT
+         visitor_id,
+         MAX(device_type) AS device_type,
+         MAX(os_name) AS os_name,
+         MAX(browser_name) AS browser_name,
+         MAX(screen_size) AS screen_size,
+         (ARRAY_AGG(ip_address ORDER BY created_at DESC))[1] AS ip_address,
+         COUNT(*)::text AS hits_count,
+         COALESCE(
+           STRING_AGG(DISTINCT NULLIF(user_login, ''), ', '),
+           ''
+         ) AS logins_list,
+         MAX(created_at)::text AS last_seen_at
+       FROM site_visit_events
+       GROUP BY visitor_id
+       ORDER BY MAX(created_at) DESC
+       LIMIT $1 OFFSET $2`,
+      [pageSize + 1, offset]
+    ).catch(() => ({ rows: [] })),
+  ]);
+
+  const counts = countRes.rows[0] ?? { total_devices: '0', today_devices: '0' };
+  const hasNext = res.rows.length > pageSize;
+  const items = res.rows.slice(0, pageSize);
+
+  const lines = items.map((d, idx) => {
+    const num = offset + idx + 1;
+    const scr = d.screen_size ? `, ${escapeTgHtml(d.screen_size)}` : '';
+    const who = d.logins_list
+      ? `<code>${escapeTgHtml(d.logins_list)}</code>`
+      : `<i>Mehmon (login qilmagan)</i>`;
+    return (
+      `<b>${num}. ${escapeTgHtml(d.device_type)}</b> — ${escapeTgHtml(d.os_name)} (${escapeTgHtml(d.browser_name)}${scr})\n` +
+      `   • 👤 Kimlar: ${who}\n` +
+      `   • 🌐 IP: <code>${escapeTgHtml(d.ip_address || '—')}</code> | Ko‘rishlar: <b>${d.hits_count}</b> ta\n` +
+      `   • 🕒 Oxirgi: <i>${escapeTgHtml(formatTashkentDateTime(d.last_seen_at))}</i>`
+    );
+  });
+
+  const text =
+    `📱 <b>Saytga kirgan qurilmalar — Jami: ${counts.total_devices} ta (bugun: ${counts.today_devices} ta)</b>\n` +
+    `<i>${safePage + 1}-sahifa</i>\n\n` +
+    (lines.length > 0 ? lines.join('\n\n') : '<i>Hozircha qurilmalar qayd etilmagan.</i>');
+
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `admin:devices:${safePage - 1}` });
+  if (hasNext) navRow.push({ text: 'Keyingi ➡️', callback_data: `admin:devices:${safePage + 1}` });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) keyboard.push(navRow);
+  keyboard.push([
+    { text: '🔄 Yangilash', callback_data: `admin:devices:${safePage}` },
+    { text: '🏠 Menyu', callback_data: 'admin:menu' },
+  ]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
 }
 
 async function renderAdminSiteVisits(chatId: string, page: number, editMessageId?: number): Promise<void> {
@@ -923,6 +1014,8 @@ export async function processTelegramUpdate(
         await renderAdminStats(chatId, messageId);
       } else if (data.startsWith('admin:recent:')) {
         await renderAdminRecent(chatId, Number(data.slice('admin:recent:'.length)) || 0, messageId);
+      } else if (data.startsWith('admin:devices:')) {
+        await renderAdminDevices(chatId, Number(data.slice('admin:devices:'.length)) || 0, messageId);
       } else if (data.startsWith('admin:site:')) {
         await renderAdminSiteVisits(chatId, Number(data.slice('admin:site:'.length)) || 0, messageId);
       } else if (data.startsWith('admin:logins:')) {
