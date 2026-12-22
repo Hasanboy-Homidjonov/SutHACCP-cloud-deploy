@@ -364,10 +364,14 @@ function adminHomeKeyboard() {
     inline_keyboard: [
       [
         { text: '📊 Statistika', callback_data: 'admin:stats' },
-        { text: '📜 Oxirgi harakatlar', callback_data: 'admin:recent:0' },
+        { text: '📜 Bot harakatlari', callback_data: 'admin:recent:0' },
       ],
       [
-        { text: '👥 Foydalanuvchilar', callback_data: 'admin:users:0' },
+        { text: '🌐 Sayt tashriflari', callback_data: 'admin:site:0' },
+        { text: '🔑 Sayt loginlari', callback_data: 'admin:logins:0' },
+      ],
+      [
+        { text: '👥 Bot foydalanuvchilari', callback_data: 'admin:users:0' },
         { text: '🔄 Yangilash', callback_data: 'admin:menu' },
       ],
     ],
@@ -375,37 +379,47 @@ function adminHomeKeyboard() {
 }
 
 async function renderAdminMenu(chatId: string, editMessageId?: number): Promise<void> {
-  const statsRes = await dbQuery<{
-    total_events: string;
-    unique_users: string;
-    total_starts: string;
-    today_events: string;
-  }>(
-    `SELECT
-       COUNT(*)::text AS total_events,
-       COUNT(DISTINCT chat_id) FILTER (WHERE is_owner = FALSE)::text AS unique_users,
-       COUNT(*) FILTER (WHERE event_type IN ('START', 'START_LINK') AND is_owner = FALSE)::text AS total_starts,
-       COUNT(*) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()) AND is_owner = FALSE)::text AS today_events
-     FROM telegram_bot_events`
-  ).catch(() => ({
-    rows: [{ total_events: '0', unique_users: '0', total_starts: '0', today_events: '0' }],
-  }));
+  const [statsRes, siteRes] = await Promise.all([
+    dbQuery<{
+      total_events: string;
+      unique_users: string;
+      total_starts: string;
+      today_events: string;
+    }>(
+      `SELECT
+         COUNT(*)::text AS total_events,
+         COUNT(DISTINCT chat_id) FILTER (WHERE is_owner = FALSE)::text AS unique_users,
+         COUNT(*) FILTER (WHERE event_type IN ('START', 'START_LINK') AND is_owner = FALSE)::text AS total_starts,
+         COUNT(*) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()) AND is_owner = FALSE)::text AS today_events
+       FROM telegram_bot_events`
+    ).catch(() => ({
+      rows: [{ total_events: '0', unique_users: '0', total_starts: '0', today_events: '0' }],
+    })),
+    dbQuery<{ visitors: string; logins: string; today_visitors: string }>(
+      `SELECT
+         COUNT(DISTINCT visitor_id)::text AS visitors,
+         COUNT(*) FILTER (WHERE event_type = 'LOGIN')::text AS logins,
+         COUNT(DISTINCT visitor_id) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()))::text AS today_visitors
+       FROM site_visit_events`
+    ).catch(() => ({ rows: [{ visitors: '0', logins: '0', today_visitors: '0' }] })),
+  ]);
 
   const s = statsRes.rows[0] ?? { total_events: '0', unique_users: '0', total_starts: '0', today_events: '0' };
+  const w = siteRes.rows[0] ?? { visitors: '0', logins: '0', today_visitors: '0' };
   const text =
     `🔐 <b>SutHACCP Bot — Shaxsiy Admin Panel</b>\n` +
     `<i>Faqat egasi (ID: ${escapeTgHtml(chatId)}) uchun ko‘rinadi</i>\n\n` +
-    `<blockquote>👥 <b>Unikal foydalanuvchilar:</b> ${s.unique_users} ta\n` +
-    `🟢 <b>Jami /start bosishlar:</b> ${s.total_starts} ta\n` +
-    `📅 <b>Bugungi harakatlar:</b> ${s.today_events} ta\n` +
-    `🧾 <b>Barcha qaydlar:</b> ${s.total_events} ta</blockquote>\n\n` +
+    `<blockquote>🤖 <b>Bot foydalanuvchilari:</b> ${s.unique_users} ta (/start: ${s.total_starts})\n` +
+    `📅 <b>Bugungi bot harakatlari:</b> ${s.today_events} ta (jami: ${s.total_events})</blockquote>\n\n` +
+    `<blockquote>🌐 <b>Saytga kirgan qurilmalar:</b> ${w.visitors} ta (bugun: ${w.today_visitors})\n` +
+    `🔑 <b>Sayt loginlari:</b> ${w.logins} marta</blockquote>\n\n` +
     `Kerakli bo‘limni tanlang:`;
 
   await sendOrEditAdminMessage(chatId, text, adminHomeKeyboard(), editMessageId);
 }
 
 async function renderAdminStats(chatId: string, editMessageId?: number): Promise<void> {
-  const [evRes, tenantRes] = await Promise.all([
+  const [evRes, tenantRes, siteRes] = await Promise.all([
     dbQuery<{
       unique_users: string;
       total_starts: string;
@@ -429,20 +443,30 @@ async function renderAdminStats(chatId: string, editMessageId?: number): Promise
          (SELECT COUNT(*)::text FROM registration_requests WHERE status = 'PENDING') AS pending,
          (SELECT COUNT(*)::text FROM users) AS users`
     ).catch(() => ({ rows: [{ tenants: '0', pending: '0', users: '0' }] })),
+    dbQuery<{ visitors: string; page_views: string; logins: string; today_visitors: string }>(
+      `SELECT
+         COUNT(DISTINCT visitor_id)::text AS visitors,
+         COUNT(*)::text AS page_views,
+         COUNT(*) FILTER (WHERE event_type = 'LOGIN')::text AS logins,
+         COUNT(DISTINCT visitor_id) FILTER (WHERE created_at >= DATE_TRUNC('day', NOW()))::text AS today_visitors
+       FROM site_visit_events`
+    ).catch(() => ({ rows: [{ visitors: '0', page_views: '0', logins: '0', today_visitors: '0' }] })),
   ]);
 
   const e = evRes.rows[0];
   const t = tenantRes.rows[0];
+  const w = siteRes.rows[0];
   const text =
-    `📊 <b>Bot va Platforma Statistikasi</b>\n\n` +
+    `📊 <b>Bot va Sayt Statistikasi</b>\n\n` +
+    `<blockquote>🌐 <b>Sayt tashrifchilari (qurilmalar):</b> ${w.visitors} ta\n` +
+    `📅 <b>Bugun saytga kirganlar:</b> ${w.today_visitors} ta\n` +
+    `📄 <b>Jami ko‘rilgan sahifalar:</b> ${w.page_views} ta\n` +
+    `🔑 <b>Tizimga login kirishlar:</b> ${w.logins} marta</blockquote>\n\n` +
     `<blockquote>👥 <b>Bot foydalanuvchilari:</b> ${e.unique_users} nafar\n` +
     `🟢 <b>Jami /start bosishlar:</b> ${e.total_starts} marta\n` +
     `🔗 <b>Sayt havolasi orqali /start:</b> ${e.linked_starts} marta\n` +
-    `📅 <b>Bugun kirganlar:</b> ${e.today_users} nafar\n` +
     `🚫 <b>Ruxsatsiz admin urinishi:</b> ${e.unauth_attempts} ta</blockquote>\n\n` +
-    `<blockquote>🏢 <b>Platformadagi korxonalar:</b> ${t.tenants} ta\n` +
-    `⏳ <b>Kutilayotgan so‘rovlar:</b> ${t.pending} ta\n` +
-    `👤 <b>Sayt foydalanuvchilari:</b> ${t.users} nafar</blockquote>\n\n` +
+    `<blockquote>🏢 <b>Platformadagi korxonalar:</b> ${t.tenants} ta | ⏳ So‘rovlar: ${t.pending} ta | 👤 Xodimlar: ${t.users}</blockquote>\n\n` +
     `🕒 Yangilandi: ${escapeTgHtml(formatTashkentDateTime(new Date()))}`;
 
   await sendOrEditAdminMessage(
@@ -578,6 +602,267 @@ async function renderAdminUsers(chatId: string, page: number, editMessageId?: nu
   await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
 }
 
+export interface ParsedDeviceInfo {
+  deviceType: string;
+  osName: string;
+  browserName: string;
+  isBot: boolean;
+}
+
+export function parseDeviceInfo(userAgent: string): ParsedDeviceInfo {
+  const ua = String(userAgent || '');
+  const low = ua.toLowerCase();
+  const isBot = /headlesschrome|playwright|puppeteer|curl|wget|python-requests|bot|crawler|spider|slurp/i.test(low);
+
+  let deviceType = '💻 Kompyuter';
+  if (isBot) {
+    deviceType = '🤖 Avtomat / Bot';
+  } else if (/ipad|tablet|playbook|silk|(android(?!.*mobile))/i.test(low)) {
+    deviceType = '📱 Planshet';
+  } else if (/iphone|ipod|android.*mobile|windows phone|blackberry|opera mini|iemobile/i.test(low)) {
+    deviceType = '📱 Telefon';
+  }
+
+  let osName = 'Noma’lum OS';
+  if (/iphone/i.test(low)) {
+    const v = ua.match(/iPhone OS (\d+[_\d]*)/i)?.[1]?.replace(/_/g, '.');
+    osName = v ? `iPhone (iOS ${v})` : 'iPhone (iOS)';
+  } else if (/ipad/i.test(low)) {
+    osName = 'iPad (iPadOS)';
+  } else if (/android/i.test(low)) {
+    const ver = ua.match(/Android\s+([0-9.]+)/i)?.[1];
+    const modelRaw = ua.match(/Android[^;]*;\s*([^;)]+)/i)?.[1]?.replace(/\s+Build\/.*/i, '').trim();
+    const model = modelRaw && modelRaw !== 'K' && modelRaw.length > 1 ? ` • ${modelRaw}` : '';
+    osName = `Android${ver ? ` ${ver}` : ''}${model}`;
+  } else if (/windows nt 10\.0/i.test(low)) {
+    osName = 'Windows 10/11';
+  } else if (/windows/i.test(low)) {
+    osName = 'Windows';
+  } else if (/mac os x|macintosh/i.test(low)) {
+    osName = 'macOS';
+  } else if (/linux/i.test(low)) {
+    osName = 'Linux';
+  }
+
+  let browserName = 'Noma’lum brauzer';
+  if (/telegram/i.test(low)) {
+    browserName = 'Telegram WebView';
+  } else if (/edg\//i.test(low)) {
+    browserName = 'Microsoft Edge';
+  } else if (/opr\/|opera/i.test(low)) {
+    browserName = 'Opera';
+  } else if (/samsungbrowser/i.test(low)) {
+    browserName = 'Samsung Internet';
+  } else if (/yabrowser/i.test(low)) {
+    browserName = 'Yandex Browser';
+  } else if (/firefox|fxios/i.test(low)) {
+    browserName = 'Firefox';
+  } else if (/chrome|crios/i.test(low) && !/edg/i.test(low)) {
+    browserName = 'Chrome';
+  } else if (/safari/i.test(low) && !/chrome|crios/i.test(low)) {
+    browserName = 'Safari';
+  }
+
+  return { deviceType, osName, browserName, isBot };
+}
+
+export async function trackSiteActivityAndAlert(params: {
+  visitorId: string;
+  eventType: 'VISIT' | 'PAGE_VIEW' | 'LOGIN';
+  path: string;
+  ipAddress: string;
+  userAgent: string;
+  screenSize?: string;
+  timezone?: string;
+  userId?: string | null;
+  userLogin?: string;
+  userName?: string;
+  userRole?: string;
+  tenantName?: string;
+  sendAlert?: boolean;
+}): Promise<void> {
+  const dev = parseDeviceInfo(params.userAgent);
+  try {
+    await dbQuery(
+      `INSERT INTO site_visit_events (
+         visitor_id, event_type, path, ip_address, device_type, os_name, browser_name,
+         screen_size, timezone, user_id, user_login, user_name, user_role, tenant_name, user_agent
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+      [
+        params.visitorId.slice(0, 80),
+        params.eventType,
+        (params.path || '/').slice(0, 200),
+        (params.ipAddress || '').slice(0, 80),
+        dev.deviceType,
+        dev.osName.slice(0, 120),
+        dev.browserName.slice(0, 80),
+        (params.screenSize || '').slice(0, 40),
+        (params.timezone || '').slice(0, 60),
+        params.userId || null,
+        (params.userLogin || '').slice(0, 80),
+        (params.userName || '').slice(0, 150),
+        (params.userRole || '').slice(0, 60),
+        (params.tenantName || '').slice(0, 150),
+        (params.userAgent || '').slice(0, 400),
+      ]
+    );
+  } catch {
+    // Non-blocking if migration hasn't run yet
+  }
+
+  if (!isTelegramBotEnabled()) return;
+  if (dev.isBot) return;
+  const shouldAlert = params.sendAlert ?? (params.eventType === 'VISIT' || params.eventType === 'LOGIN');
+  if (!shouldAlert) return;
+
+  const ownerChatId = getTelegramOwnerChatId();
+  if (!ownerChatId) return;
+
+  const timeStr = formatTashkentDateTime(new Date());
+  const title =
+    params.eventType === 'LOGIN'
+      ? '🔑 <b>Saytga foydalanuvchi kirdi (Login)!</b>'
+      : '🌐 <b>Saytga yangi tashrif!</b>';
+
+  const whoBlock = params.userLogin
+    ? `👤 <b>Kim:</b> ${escapeTgHtml(params.userName || params.userLogin)} (<code>${escapeTgHtml(params.userLogin)}</code> • ${escapeTgHtml(params.userRole || '')})\n` +
+      (params.tenantName ? `🏢 <b>Korxona:</b> ${escapeTgHtml(params.tenantName)}\n` : '')
+    : `👤 <b>Kim:</b> <i>Hali login qilmagan mehmon</i>\n`;
+
+  const msg =
+    `${title}\n\n` +
+    `<blockquote>${whoBlock}` +
+    `${escapeTgHtml(dev.deviceType)}: <b>${escapeTgHtml(dev.osName)}</b> • ${escapeTgHtml(dev.browserName)}\n` +
+    (params.screenSize ? `🖥 <b>Ekran:</b> ${escapeTgHtml(params.screenSize)}\n` : '') +
+    `📍 <b>Sahifa:</b> <code>${escapeTgHtml(params.path || '/')}</code>\n` +
+    `🌐 <b>IP:</b> <code>${escapeTgHtml(params.ipAddress || '—')}</code>\n` +
+    `🕒 <b>Vaqt:</b> ${escapeTgHtml(timeStr)}</blockquote>`;
+
+  await sendTelegramMessage(ownerChatId, msg, {
+    parseMode: 'HTML',
+    replyMarkup: {
+      inline_keyboard: [[{ text: '🔐 Admin Panelni ochish', callback_data: 'admin:open' }]],
+    },
+  });
+}
+
+async function renderAdminSiteVisits(chatId: string, page: number, editMessageId?: number): Promise<void> {
+  const safePage = Math.max(0, page);
+  const pageSize = 7;
+  const offset = safePage * pageSize;
+
+  const res = await dbQuery<{
+    visitor_id: string;
+    event_type: string;
+    path: string;
+    ip_address: string;
+    device_type: string;
+    os_name: string;
+    browser_name: string;
+    screen_size: string;
+    user_login: string;
+    user_name: string;
+    user_role: string;
+    created_at: string;
+  }>(
+    `SELECT visitor_id, event_type, path, ip_address, device_type, os_name, browser_name,
+            screen_size, user_login, user_name, user_role, created_at
+     FROM site_visit_events
+     ORDER BY created_at DESC
+     LIMIT $1 OFFSET $2`,
+    [pageSize + 1, offset]
+  ).catch(() => ({ rows: [] }));
+
+  const hasNext = res.rows.length > pageSize;
+  const items = res.rows.slice(0, pageSize);
+
+  const lines = items.map((r, idx) => {
+    const num = offset + idx + 1;
+    const who = r.user_login
+      ? `${escapeTgHtml(r.user_name || r.user_login)} (<code>${escapeTgHtml(r.user_login)}</code>)`
+      : `<i>Mehmon</i> [<code>${escapeTgHtml(r.visitor_id.slice(0, 8))}</code>]`;
+    const icon = r.event_type === 'LOGIN' ? '🔑' : r.event_type === 'VISIT' ? '🟢' : '📄';
+    const scr = r.screen_size ? ` • ${escapeTgHtml(r.screen_size)}` : '';
+    return (
+      `<b>${num}. ${icon}</b> ${who}\n` +
+      `   • ${escapeTgHtml(r.device_type)} — ${escapeTgHtml(r.os_name)} (${escapeTgHtml(r.browser_name)}${scr})\n` +
+      `   • <code>${escapeTgHtml(r.path)}</code> | IP: <code>${escapeTgHtml(r.ip_address || '—')}</code>\n` +
+      `   • <i>${escapeTgHtml(formatTashkentDateTime(r.created_at))}</i>`
+    );
+  });
+
+  const text =
+    `🌐 <b>Sayt tashriflari va qurilmalar (${safePage + 1}-sahifa)</b>\n\n` +
+    (lines.length > 0 ? lines.join('\n\n') : '<i>Hozircha saytga tashriflar qayd etilmagan.</i>');
+
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `admin:site:${safePage - 1}` });
+  if (hasNext) navRow.push({ text: 'Keyingi ➡️', callback_data: `admin:site:${safePage + 1}` });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) keyboard.push(navRow);
+  keyboard.push([
+    { text: '🔄 Yangilash', callback_data: `admin:site:${safePage}` },
+    { text: '🏠 Menyu', callback_data: 'admin:menu' },
+  ]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
+}
+
+async function renderAdminSiteLogins(chatId: string, page: number, editMessageId?: number): Promise<void> {
+  const safePage = Math.max(0, page);
+  const pageSize = 7;
+  const offset = safePage * pageSize;
+
+  const res = await dbQuery<{
+    ip_address: string;
+    device_type: string;
+    os_name: string;
+    browser_name: string;
+    user_login: string;
+    user_name: string;
+    user_role: string;
+    tenant_name: string;
+    created_at: string;
+  }>(
+    `SELECT ip_address, device_type, os_name, browser_name, user_login, user_name, user_role, tenant_name, created_at
+     FROM site_visit_events
+     WHERE event_type = 'LOGIN'
+     ORDER BY created_at DESC
+     LIMIT $1 OFFSET $2`,
+    [pageSize + 1, offset]
+  ).catch(() => ({ rows: [] }));
+
+  const hasNext = res.rows.length > pageSize;
+  const items = res.rows.slice(0, pageSize);
+
+  const lines = items.map((r, idx) => {
+    const num = offset + idx + 1;
+    return (
+      `<b>${num}. 🔑</b> ${escapeTgHtml(r.user_name || r.user_login)} (<code>${escapeTgHtml(r.user_login)}</code> • ${escapeTgHtml(r.user_role)})\n` +
+      `   • ${escapeTgHtml(r.device_type)} — ${escapeTgHtml(r.os_name)} (${escapeTgHtml(r.browser_name)})\n` +
+      `   • IP: <code>${escapeTgHtml(r.ip_address || '—')}</code> | <i>${escapeTgHtml(formatTashkentDateTime(r.created_at))}</i>`
+    );
+  });
+
+  const text =
+    `🔑 <b>Saytga Login kirishlar (${safePage + 1}-sahifa)</b>\n\n` +
+    (lines.length > 0 ? lines.join('\n\n') : '<i>Hozircha login kirishlari qayd etilmagan.</i>');
+
+  const navRow: Array<{ text: string; callback_data: string }> = [];
+  if (safePage > 0) navRow.push({ text: '⬅️ Oldingi', callback_data: `admin:logins:${safePage - 1}` });
+  if (hasNext) navRow.push({ text: 'Keyingi ➡️', callback_data: `admin:logins:${safePage + 1}` });
+
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (navRow.length > 0) keyboard.push(navRow);
+  keyboard.push([
+    { text: '🔄 Yangilash', callback_data: `admin:logins:${safePage}` },
+    { text: '🏠 Menyu', callback_data: 'admin:menu' },
+  ]);
+
+  await sendOrEditAdminMessage(chatId, text, { inline_keyboard: keyboard }, editMessageId);
+}
+
 /**
  * Processes a single Telegram update (from either webhook or `getUpdates` polling).
  */
@@ -638,6 +923,10 @@ export async function processTelegramUpdate(
         await renderAdminStats(chatId, messageId);
       } else if (data.startsWith('admin:recent:')) {
         await renderAdminRecent(chatId, Number(data.slice('admin:recent:'.length)) || 0, messageId);
+      } else if (data.startsWith('admin:site:')) {
+        await renderAdminSiteVisits(chatId, Number(data.slice('admin:site:'.length)) || 0, messageId);
+      } else if (data.startsWith('admin:logins:')) {
+        await renderAdminSiteLogins(chatId, Number(data.slice('admin:logins:'.length)) || 0, messageId);
       } else if (data.startsWith('admin:users:')) {
         await renderAdminUsers(chatId, Number(data.slice('admin:users:'.length)) || 0, messageId);
       }

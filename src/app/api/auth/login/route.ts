@@ -5,6 +5,7 @@ import { createSession, getClientIp, SESSION_COOKIE_NAME } from '@/modules/auth/
 import { getDashboardPathForRole, normalizeRole } from '@/modules/auth/rbac';
 import { writeAuditLog } from '@/modules/audit/service';
 import { validateInternationalPhone } from '@/lib/validation/enterprise';
+import { trackSiteActivityAndAlert } from '@/modules/onboarding/telegram';
 
 function normalizePhoneDigits(raw: string): string {
   return String(raw || '').replace(/[^0-9]/g, '');
@@ -270,6 +271,22 @@ export async function POST(req: Request) {
       entityType: 'session',
       entityId: user.id,
       ipAddress: ip,
+    });
+
+    const cookieHeader = req.headers.get('cookie') || '';
+    const vidMatch = cookieHeader.match(/(?:^|;\s*)sh_vid=([^;]+)/);
+    await trackSiteActivityAndAlert({
+      visitorId: vidMatch?.[1] || ip || user.id,
+      eventType: 'LOGIN',
+      path: getDashboardPathForRole(canonicalRole),
+      ipAddress: ip,
+      userAgent: ua,
+      userId: user.id,
+      userLogin: user.login,
+      userName: user.full_name,
+      userRole: canonicalRole,
+      tenantName: resolvedTenantName,
+      sendAlert: true,
     });
 
     const res = NextResponse.json({
